@@ -1,3 +1,6 @@
+// REQUIRED BEFORE DEPLOY: run `npm install ffmpeg-static` in the Node.js server project and commit package.json/package-lock.json.
+// Then copy this complete text into server.js in your Render service repository.
+
 const express = require("express");
 const multer = require("multer");
 const fs = require("fs");
@@ -5,6 +8,8 @@ const path = require("path");
 const crypto = require("crypto");
 const { pipeline } = require("stream");
 const { promisify } = require("util");
+const { spawn } = require("child_process");
+const ffmpegPath = require("ffmpeg-static");
 const { google } = require("googleapis");
 const { authenticate } = require("@google-cloud/local-auth");
 const http = require("http");
@@ -127,6 +132,50 @@ function cleanup(file) {
     } catch (error) {
         console.error("Cleanup error:", error.message);
     }
+}
+
+// Convert every uploaded video to a browser-friendly MP4 before sending it to Drive.
+// ffmpeg-static is included as a project dependency so Render has an FFmpeg binary.
+function convertVideoToMp4(inputPath) {
+    return new Promise((resolve, reject) => {
+        if (!ffmpegPath) {
+            return reject(new Error("FFmpeg is unavailable. Install the ffmpeg-static dependency and redeploy."));
+        }
+
+        const outputPath = `${inputPath}.converted.mp4`;
+        const args = [
+            "-y",
+            "-i", inputPath,
+            "-map", "0:v:0",
+            "-map", "0:a:0?",
+            "-c:v", "libx264",
+            "-preset", "veryfast",
+            "-crf", "23",
+            "-pix_fmt", "yuv420p",
+            "-c:a", "aac",
+            "-b:a", "128k",
+            "-movflags", "+faststart",
+            "-f", "mp4",
+            outputPath
+        ];
+
+        const child = spawn(ffmpegPath, args, { stdio: ["ignore", "ignore", "pipe"] });
+        let errorOutput = "";
+        child.stderr.on("data", chunk => {
+            errorOutput = (errorOutput + chunk.toString()).slice(-12000);
+        });
+        child.once("error", error => {
+            cleanup(outputPath);
+            reject(new Error(`Could not start FFmpeg: ${error.message}`));
+        });
+        child.once("close", code => {
+            if (code !== 0 || !fs.existsSync(outputPath) || fs.statSync(outputPath).size === 0) {
+                cleanup(outputPath);
+                return reject(new Error(`Video conversion to MP4 failed. ${errorOutput.slice(-1500)}`));
+            }
+            resolve(outputPath);
+        });
+    });
 }
 
 function statusOf(error) {
@@ -435,7 +484,7 @@ app.get("/health", (req, res) => {
         uptimeSeconds: Math.round(process.uptime()),
         memoryBytes: process.memoryUsage().rss,
         activeUploads,
-        playbackQuality: "original",
+        playbackQuality: "mp4-h264-aac",
         playbackMode: "range-proxy",
         playbackBandwidth: "requested byte ranges only",
         liveStreamingEnabled: firebaseAdminReady,
@@ -468,6 +517,7 @@ app.post(
     ]),
     async (req, res) => {
         let localVideo = null;
+        let localConvertedVideo = null;
         let localThumbnail = null;
 
         try {
@@ -487,9 +537,15 @@ app.post(
             const d = await getDrive();
             const uploadId = safeUploadId(req.body.uploadId);
 
-            const videoName = String(
+            const requestedVideoName = String(
                 req.body.name || videoFile.originalname
             ).slice(0, 240);
+
+            // Always store a real H.264/AAC MP4, not a renamed WebM file.
+            localConvertedVideo = await convertVideoToMp4(localVideo);
+            const mp4BaseName = path.basename(requestedVideoName, path.extname(requestedVideoName)) || "ThoVid-video";
+            const videoName = `${mp4BaseName}.mp4`;
+            const storedVideoSize = fs.statSync(localConvertedVideo).size;
 
             let videoMeta = await findExistingUpload(uploadId);
             let fileId;
@@ -514,10 +570,8 @@ app.post(
                         }
                     },
                     media: {
-                        mimeType:
-                            videoFile.mimetype ||
-                            "application/octet-stream",
-                        body: fs.createReadStream(localVideo)
+                        mimeType: "video/mp4",
+                        body: fs.createReadStream(localConvertedVideo)
                     },
                     fields: "id,name,mimeType,size,parents,appProperties"
                 });
@@ -586,6 +640,8 @@ app.post(
 
             cleanup(localVideo);
             localVideo = null;
+            cleanup(localConvertedVideo);
+            localConvertedVideo = null;
 
             cleanup(localThumbnail);
             localThumbnail = null;
@@ -607,11 +663,8 @@ app.post(
                 uploadId,
                 fileId,
                 name: videoMeta.name || videoName,
-                mimeType:
-                    videoMeta.mimeType ||
-                    videoFile.mimetype ||
-                    "application/octet-stream",
-                size: videoMeta.size || videoFile.size,
+                mimeType: "video/mp4",
+                size: videoMeta.size || storedVideoSize,
                 driveUrl:
                     `https://drive.google.com/file/d/${fileId}/view`,
                 previewUrl:
@@ -634,6 +687,7 @@ app.post(
             );
 
             cleanup(localVideo);
+            cleanup(localConvertedVideo);
             cleanup(localThumbnail);
 
             if (!res.headersSent && !res.destroyed) {
@@ -913,7 +967,7 @@ async function getCachedDriveMetadata(d, fileId) {
         if (oldestKey) driveMetadataCache.delete(oldestKey);
     }
     driveMetadataCache.set(fileId, {
-        data: { size, mimeType: data.mimeType || "video/mp4", name: data.name || "" },
+        data: { size, mimeType: data.mimeType || "application/octet-stream", name: data.name || "" },
         expiresAt: now + DRIVE_METADATA_TTL_MS
     });
     return driveMetadataCache.get(fileId).data;
@@ -1534,6 +1588,19 @@ app.post("/account/finalize-delete", async(req,res) => {
     }
 });
 
+function getLiveIceServers() {
+    const fallback = [{ urls: "stun:stun.l.google.com:19302" }];
+    if (!process.env.LIVE_ICE_SERVERS_JSON) return fallback;
+    try {
+        const parsed = JSON.parse(process.env.LIVE_ICE_SERVERS_JSON);
+        if (!Array.isArray(parsed) || !parsed.length) return fallback;
+        return parsed.filter(item => item && item.urls);
+    } catch (error) {
+        console.warn("LIVE_ICE_SERVERS_JSON is invalid; using public STUN only:", error.message);
+        return fallback;
+    }
+}
+
 app.get("/live/config", (req, res) => {
     res.set("Cache-Control", "no-store");
     res.json({
@@ -1541,8 +1608,9 @@ app.get("/live/config", (req, res) => {
         signalingPath: LIVE_WS_PATH,
         maxViewers: MAX_LIVE_VIEWERS,
         transport: "WebRTC peer-to-peer",
+        iceServers: getLiveIceServers(),
         message: firebaseAdminReady
-            ? "WebRTC signaling is configured. A public STUN/TURN configuration may still be needed for some networks."
+            ? "WebRTC signaling is configured. TURN credentials are required for networks that block direct peer connections."
             : "Configure Firebase Admin environment variables in Render."
     });
 });
@@ -1739,6 +1807,7 @@ wss.on("connection", ws => {
             liveRooms.delete(client.streamId);
         } else {
             room.viewers.delete(client.id);
+            if (room.publisher) wsSend(room.publisher.ws,{type:"viewer-left",clientId:client.id});
             await updateLiveViewerCount(client.streamId,room);
             if (!room.publisher && room.viewers.size === 0) liveRooms.delete(client.streamId);
         }
