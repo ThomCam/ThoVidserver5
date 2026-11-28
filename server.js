@@ -60,7 +60,8 @@ app.disable("x-powered-by");
 // CORS must run before every route and before body parsing so even OPTIONS
 // preflight responses and error responses include the required headers.
 // Wildcard origin is intentional: this API authenticates with Bearer tokens,
-// not browser cookies, and the ThoVid page may be opened from file:// (Origin: null).
+// not browser cookies. Host the page on HTTPS; file:// pages have opaque origins
+// and can behave inconsistently across browser features and WebSockets.
 app.use((req, res, next) => {
     res.setHeader("Access-Control-Allow-Origin", "*");
     res.setHeader("Access-Control-Allow-Methods", "GET, HEAD, POST, PUT, PATCH, DELETE, OPTIONS");
@@ -230,13 +231,26 @@ async function getAuth() {
     if (authPromise) return authPromise;
 
     authPromise = (async () => {
-        if (!fs.existsSync(CREDENTIALS_PATH)) {
-            throw new Error("credentials.json not found.");
+        // Render supports environment-based OAuth configuration as well as
+        // Secret Files. Keep secrets out of source control and browser code.
+        let credentials = null;
+        let savedToken = null;
+
+        if (process.env.GOOGLE_OAUTH_CLIENT_JSON) {
+            credentials = JSON.parse(process.env.GOOGLE_OAUTH_CLIENT_JSON);
+        } else if (fs.existsSync(CREDENTIALS_PATH)) {
+            credentials = JSON.parse(fs.readFileSync(CREDENTIALS_PATH, "utf8"));
         }
 
-        const credentials = JSON.parse(
-            fs.readFileSync(CREDENTIALS_PATH, "utf8")
-        );
+        if (process.env.GOOGLE_OAUTH_TOKEN_JSON) {
+            savedToken = JSON.parse(process.env.GOOGLE_OAUTH_TOKEN_JSON);
+        } else if (fs.existsSync(TOKEN_PATH)) {
+            savedToken = JSON.parse(fs.readFileSync(TOKEN_PATH, "utf8"));
+        }
+
+        if (!credentials) {
+            throw new Error("Google OAuth client credentials are missing. Configure GOOGLE_OAUTH_CLIENT_JSON or a credentials.json Secret File.");
+        }
 
         const config = credentials.installed || credentials.web;
 
@@ -246,16 +260,12 @@ async function getAuth() {
             );
         }
 
-        if (fs.existsSync(TOKEN_PATH)) {
+        if (savedToken) {
             try {
-                const saved = JSON.parse(
-                    fs.readFileSync(TOKEN_PATH, "utf8")
-                );
-
                 const tokens =
-                    saved.credentials ||
-                    saved.tokens ||
-                    saved;
+                    savedToken.credentials ||
+                    savedToken.tokens ||
+                    savedToken;
 
                 if (tokens?.access_token) {
                     const client = new google.auth.OAuth2(
@@ -301,7 +311,7 @@ async function getAuth() {
 
         if (process.env.RENDER) {
             throw new Error(
-                "token.json is missing or invalid. Add a valid token.json as a Render Secret File."
+                "Google OAuth token is missing or invalid. Configure GOOGLE_OAUTH_TOKEN_JSON or add token.json as a Render Secret File."
             );
         }
 
@@ -488,6 +498,7 @@ app.get("/health", (req, res) => {
         playbackMode: "range-proxy",
         playbackBandwidth: "requested byte ranges only",
         liveStreamingEnabled: firebaseAdminReady,
+        googleDriveConfigured: !!(process.env.GOOGLE_OAUTH_CLIENT_JSON && process.env.GOOGLE_OAUTH_TOKEN_JSON) || (fs.existsSync(CREDENTIALS_PATH) && fs.existsSync(TOKEN_PATH)),
         cors: "enabled"
     });
 });
@@ -1178,6 +1189,12 @@ app.post("/premium/admin-grant", async (req, res) => {
 
 app.get("/premium/profile/:uid", async (req, res) => {
     try {
+        if (!firebaseAdminReady) {
+            return res.status(503).set("Cache-Control", "no-store").json({
+                active: false,
+                error: "Premium profile service is temporarily unavailable."
+            });
+        }
         const uid = String(req.params.uid || "");
         if (!/^[A-Za-z0-9_-]{1,128}$/.test(uid)) return res.status(400).json({ active: false });
         const [premiumSnap, userSnap] = await Promise.all([
@@ -1641,7 +1658,11 @@ app.post("/live/create", async (req, res) => {
         res.set("Cache-Control", "no-store");
         res.json({ success:true, streamId, viewerUrl: String(req.headers.origin || "") + "?live=" + streamId, maxViewers:MAX_LIVE_VIEWERS });
     } catch (error) {
-        res.status(401).json({ success:false, error:error.message || "Could not create live stream." });
+        console.error("LIVE CREATE ERROR:", error.message);
+        const status = error.message === "Sign in is required." ? 401 :
+            error.message === "Firebase Admin is not configured." ? 503 :
+            (error.httpStatus || 500);
+        res.status(status).json({ success:false, error:error.message || "Could not create live stream." });
     }
 });
 
