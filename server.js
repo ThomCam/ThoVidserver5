@@ -53,6 +53,21 @@ let drive = null;
 let authPromise = null;
 let activeUploads = 0;
 
+// Keep recent upload state in memory. The browser polls this endpoint after a
+// proxy/network interruption; while an upload is running, do not issue repeated
+// Google Drive list queries every few seconds.
+const uploadJobStates = new Map();
+const MAX_UPLOAD_JOB_STATES = 500;
+function rememberUploadState(uploadId, state) {
+    if (!uploadId) return;
+    uploadJobStates.delete(uploadId);
+    uploadJobStates.set(uploadId, { ...state, updatedAt: Date.now() });
+    while (uploadJobStates.size > MAX_UPLOAD_JOB_STATES) {
+        const oldestId = uploadJobStates.keys().next().value;
+        uploadJobStates.delete(oldestId);
+    }
+}
+
 fs.mkdirSync(UPLOAD_DIR, { recursive: true });
 
 app.disable("x-powered-by");
@@ -150,7 +165,8 @@ function convertVideoToMp4(inputPath) {
             "-map", "0:v:0",
             "-map", "0:a:0?",
             "-c:v", "libx264",
-            "-preset", "veryfast",
+            "-preset", "ultrafast",
+            "-threads", "1",
             "-crf", "23",
             "-pix_fmt", "yuv420p",
             "-c:a", "aac",
@@ -513,11 +529,33 @@ app.get("/upload/status/:uploadId", async (req, res) => {
             return res.status(400).json({ success: false, error: "Invalid upload ID." });
         }
 
+        const knownState = uploadJobStates.get(uploadId);
+        if (knownState?.status === "processing") {
+            return res.status(202).set("Cache-Control", "no-store").json({
+                success: false,
+                pending: true,
+                state: "processing"
+            });
+        }
+        if (knownState?.status === "completed" && knownState.result) {
+            return res.set("Cache-Control", "no-store").json(knownState.result);
+        }
+        if (knownState?.status === "failed") {
+            return res.status(500).set("Cache-Control", "no-store").json({
+                success: false,
+                pending: false,
+                error: knownState.error || "The upload failed on this server."
+            });
+        }
+
+        // No local state usually means this process restarted after the upload
+        // began. Fall back to Drive once to recover a file completed before restart.
         const videoMeta = await findExistingUpload(uploadId);
         if (!videoMeta) {
             return res.status(202).set("Cache-Control", "no-store").json({
                 success: false,
-                pending: true
+                pending: true,
+                state: "not-found-yet"
             });
         }
 
@@ -585,6 +623,7 @@ app.post(
         let localVideo = null;
         let localConvertedVideo = null;
         let localThumbnail = null;
+        let uploadId = null;
 
         try {
             const videoFile = req.files?.video?.[0];
@@ -600,8 +639,9 @@ app.post(
             localVideo = videoFile.path;
             localThumbnail = thumbnailFile?.path || null;
 
+            uploadId = safeUploadId(req.body.uploadId);
+            rememberUploadState(uploadId, { status: "processing" });
             const d = await getDrive();
-            const uploadId = safeUploadId(req.body.uploadId);
 
             const requestedVideoName = String(
                 req.body.name || videoFile.originalname
@@ -727,7 +767,7 @@ app.post(
 
             res.set("Cache-Control", "no-store");
 
-            res.json({
+            const uploadResponse = {
                 success: true,
                 uploadId,
                 fileId,
@@ -746,7 +786,9 @@ app.post(
                 thumbnailPreviewUrl: thumbnailFileId
                     ? `https://drive.google.com/thumbnail?id=${encodeURIComponent(thumbnailFileId)}&sz=w640`
                     : null
-            });
+            };
+            rememberUploadState(uploadId, { status: "completed", result: uploadResponse });
+            res.json(uploadResponse);
 
             console.log("Upload complete:", fileId);
         } catch (error) {
@@ -754,6 +796,12 @@ app.post(
                 "UPLOAD ERROR:",
                 error.message || error
             );
+            if (uploadId) {
+                rememberUploadState(uploadId, {
+                    status: "failed",
+                    error: error.message || "Upload failed."
+                });
+            }
 
             cleanup(localVideo);
             cleanup(localConvertedVideo);
@@ -1902,7 +1950,8 @@ const server = http.createServer(app);
 // The hosting provider's edge/proxy timeout still applies independently.
 server.requestTimeout = 0;
 server.timeout = 0;
-server.keepAliveTimeout = 65000;
+server.keepAliveTimeout = 120000;
+server.headersTimeout = 125000;
 server.headersTimeout = 66000;
 const wss = new WebSocket.Server({ noServer:true, maxPayload: 1024 * 1024 });
 
