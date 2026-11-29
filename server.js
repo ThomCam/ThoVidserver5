@@ -1,5 +1,3 @@
-// REQUIRED BEFORE DEPLOY: run `npm install ffmpeg-static` in the Node.js server project and commit package.json/package-lock.json.
-// Then copy this complete text into server.js in your Render service repository.
 
 const express = require("express");
 const multer = require("multer");
@@ -82,10 +80,14 @@ app.use((req, res, next) => {
     res.setHeader("Access-Control-Allow-Methods", "GET, HEAD, POST, PUT, PATCH, DELETE, OPTIONS");
 
     const requestedHeaders = req.headers["access-control-request-headers"];
+    // Echo the browser's requested header names for valid preflight requests.
+    // This avoids rejecting future ThoVid API headers as the client evolves.
+    // Wildcard origin is safe here because this API does not use cookies.
     res.setHeader(
         "Access-Control-Allow-Headers",
-        requestedHeaders || "Content-Type, Authorization, Range, Accept"
+        requestedHeaders || "Authorization, Content-Type, Range, Accept, X-Requested-With"
     );
+    res.setHeader("Vary", "Origin");
 
     res.setHeader(
         "Access-Control-Expose-Headers",
