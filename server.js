@@ -170,8 +170,8 @@ function probeVideoStreams(inputPath) {
         });
         child.once("error", reject);
         child.once("close", () => {
-            const videoCodec = output.match(/\\bVideo:\\s*([a-zA-Z0-9_]+)/i)?.[1]?.toLowerCase() || null;
-            const audioCodec = output.match(/\\bAudio:\\s*([a-zA-Z0-9_]+)/i)?.[1]?.toLowerCase() || null;
+            const videoCodec = output.match(/\bVideo:\s*([a-zA-Z0-9_]+)/i)?.[1]?.toLowerCase() || null;
+            const audioCodec = output.match(/\bAudio:\s*([a-zA-Z0-9_]+)/i)?.[1]?.toLowerCase() || null;
             resolve({ videoCodec, audioCodec });
         });
     });
