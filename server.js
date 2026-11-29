@@ -150,49 +150,134 @@ function cleanup(file) {
     }
 }
 
-// Convert every uploaded video to a browser-friendly MP4 before sending it to Drive.
-// ffmpeg-static is included as a project dependency so Render has an FFmpeg binary.
-function convertVideoToMp4(inputPath) {
+// Keep video processing inside the memory budget of Render's small instances.
+// Probe codecs first: browser-compatible MP4 files are uploaded unchanged, compatible
+// codecs in other containers are remuxed without decoding, and only incompatible
+// files are transcoded (with a 1280px maximum dimension).
+function probeVideoStreams(inputPath) {
     return new Promise((resolve, reject) => {
         if (!ffmpegPath) {
             return reject(new Error("FFmpeg is unavailable. Install the ffmpeg-static dependency and redeploy."));
         }
 
-        const outputPath = `${inputPath}.converted.mp4`;
-        const args = [
-            "-y",
-            "-i", inputPath,
-            "-map", "0:v:0",
-            "-map", "0:a:0?",
-            "-c:v", "libx264",
-            "-preset", "ultrafast",
-            "-threads", "1",
-            "-crf", "23",
-            "-pix_fmt", "yuv420p",
-            "-c:a", "aac",
-            "-b:a", "128k",
-            "-movflags", "+faststart",
-            "-f", "mp4",
-            outputPath
-        ];
+        const child = spawn(ffmpegPath, ["-hide_banner", "-i", inputPath], {
+            stdio: ["ignore", "ignore", "pipe"]
+        });
+        let output = "";
 
-        const child = spawn(ffmpegPath, args, { stdio: ["ignore", "ignore", "pipe"] });
+        child.stderr.on("data", chunk => {
+            output = (output + chunk.toString()).slice(-16000);
+        });
+        child.once("error", reject);
+        child.once("close", () => {
+            const videoCodec = output.match(/\\bVideo:\\s*([a-zA-Z0-9_]+)/i)?.[1]?.toLowerCase() || null;
+            const audioCodec = output.match(/\\bAudio:\\s*([a-zA-Z0-9_]+)/i)?.[1]?.toLowerCase() || null;
+            resolve({ videoCodec, audioCodec });
+        });
+    });
+}
+
+function runFfmpeg(args, outputPath, mode) {
+    return new Promise((resolve, reject) => {
+        const child = spawn(ffmpegPath, args, {
+            stdio: ["ignore", "ignore", "pipe"]
+        });
         let errorOutput = "";
+
         child.stderr.on("data", chunk => {
             errorOutput = (errorOutput + chunk.toString()).slice(-12000);
         });
         child.once("error", error => {
             cleanup(outputPath);
-            reject(new Error(`Could not start FFmpeg: ${error.message}`));
+            reject(new Error("Could not start FFmpeg: " + error.message));
         });
         child.once("close", code => {
             if (code !== 0 || !fs.existsSync(outputPath) || fs.statSync(outputPath).size === 0) {
                 cleanup(outputPath);
-                return reject(new Error(`Video conversion to MP4 failed. ${errorOutput.slice(-1500)}`));
+                return reject(new Error(
+                    mode + " failed. " + errorOutput.slice(-1500)
+                ));
             }
             resolve(outputPath);
         });
     });
+}
+
+async function convertVideoToMp4(inputPath) {
+    if (!ffmpegPath) {
+        throw new Error("FFmpeg is unavailable. Install the ffmpeg-static dependency and redeploy.");
+    }
+
+    const outputPath = `${inputPath}.converted.mp4`;
+    let streams = { videoCodec: null, audioCodec: null };
+
+    try {
+        streams = await probeVideoStreams(inputPath);
+    } catch (error) {
+        console.warn("Video probe failed; using memory-limited conversion:", error.message);
+    }
+
+    const browserCompatible =
+        streams.videoCodec === "h264" &&
+        (!streams.audioCodec || streams.audioCodec === "aac");
+
+    // A correctly named H.264/AAC MP4 needs no decoding or second disk copy.
+    if (browserCompatible && path.extname(inputPath).toLowerCase() === ".mp4") {
+        console.log("Video processing: compatible MP4 passthrough.");
+        return inputPath;
+    }
+
+    // Remux compatible streams into MP4 without decoding. This uses far less
+    // CPU/RAM than transcoding and preserves the original video quality.
+    if (browserCompatible) {
+        try {
+            await runFfmpeg([
+                "-y",
+                "-i", inputPath,
+                "-map", "0:v:0",
+                "-map", "0:a:0?",
+                "-c", "copy",
+                "-movflags", "+faststart",
+                "-f", "mp4",
+                outputPath
+            ], outputPath, "MP4 remux");
+            console.log("Video processing: remuxed compatible H.264/AAC streams.");
+            return outputPath;
+        } catch (error) {
+            console.warn("MP4 remux failed; falling back to safe transcode:", error.message);
+        }
+    }
+
+    // Limit decoded frame size and all FFmpeg thread pools. A 1280px maximum
+    // dimension keeps 4K/8K uploads from exhausting a 512 MB Render instance.
+    const args = [
+        "-y",
+        "-hide_banner",
+        "-loglevel", "warning",
+        "-filter_threads", "1",
+        "-threads", "1",
+        "-i", inputPath,
+        "-map", "0:v:0",
+        "-map", "0:a:0?",
+        "-sn",
+        "-dn",
+        "-vf", "scale=w='min(1280,iw)':h='min(1280,ih)':force_original_aspect_ratio=decrease:force_divisible_by=2",
+        "-c:v", "libx264",
+        "-preset", "ultrafast",
+        "-threads", "1",
+        "-crf", "25",
+        "-pix_fmt", "yuv420p",
+        "-c:a", "aac",
+        "-b:a", "96k",
+        "-ac", "2",
+        "-movflags", "+faststart",
+        "-f", "mp4",
+        outputPath
+    ];
+
+    await runFfmpeg(args, outputPath, "Memory-limited MP4 transcode");
+    console.log("Video processing: transcoded to H.264/AAC with a 1280px maximum dimension.");
+    return outputPath;
 }
 
 function statusOf(error) {
@@ -1951,7 +2036,6 @@ const server = http.createServer(app);
 server.requestTimeout = 0;
 server.timeout = 0;
 server.keepAliveTimeout = 120000;
-server.headersTimeout = 125000;
 server.headersTimeout = 66000;
 const wss = new WebSocket.Server({ noServer:true, maxPayload: 1024 * 1024 });
 
