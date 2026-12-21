@@ -146,14 +146,15 @@ function countPendingUploads() {
 }
 
 fs.mkdirSync(UPLOAD_DIR, { recursive: true });
-// Wipe leftover temp files from crashed runs at startup.
+// IMPORTANT: Do not delete the upload directory at startup.
+// Render can restart a service while a queued upload is converting or saving.
+// Removing this directory destroyed the only local copy of accepted uploads.
+// Retain interrupted-job files rather than silently throwing them away.
 try {
-    for (const name of fs.readdirSync(UPLOAD_DIR)) {
-        try { fs.rmSync(path.join(UPLOAD_DIR, name), { force: true, recursive: true }); } catch {}
-    }
-    console.log("Cleared leftover temp files from upload directory.");
+    const retained = fs.readdirSync(UPLOAD_DIR);
+    console.log("Retaining upload working files at startup:", retained.length);
 } catch (error) {
-    console.warn("Could not clean upload directory:", error.message);
+    console.warn("Could not inspect upload directory:", error.message);
 }
 
 app.disable("x-powered-by");
@@ -2043,7 +2044,8 @@ const PREMIUM_ENTITLEMENT_RETENTION_MS = 3 * 24 * 60 * 60 * 1000;
 async function normalizePremiumEntitlement(uid, original, now = Date.now()) {
     if (!original || typeof original !== "object") return null;
     const entitlementRef = firebaseAdmin.database().ref("premiumEntitlements/" + uid);
-    let record = { ...original }, changed = false;
+    let record = { ...original };
+    let changed = false;
     if (record.active === true) {
         const expiry = Number(record.expiresAt || 0);
         if (!Number.isFinite(expiry) || expiry <= 0 || expiry <= now) {
@@ -2320,9 +2322,14 @@ app.get("/premium/admin-list", async (req, res) => {
     }
 });
 
-const premiumEntitlementCleanupTimer = setInterval(() => { cleanupPremiumEntitlements().catch(error => console.warn("Premium cleanup:", error.message)); }, 60 * 60 * 1000);
+const premiumEntitlementCleanupTimer = setInterval(() => {
+    cleanupPremiumEntitlements().catch(error => console.warn("Premium entitlement cleanup:", error.message));
+}, 60 * 60 * 1000);
 premiumEntitlementCleanupTimer.unref?.();
-setTimeout(() => { cleanupPremiumEntitlements().catch(error => console.warn("Initial Premium cleanup:", error.message)); }, 15000).unref?.();
+setTimeout(() => {
+    cleanupPremiumEntitlements().catch(error => console.warn("Initial Premium entitlement cleanup:", error.message));
+}, 15000).unref?.();
+
 // ------------------ END THOVID PREMIUM / MANUAL 30-DAY GRANTS ------------------
 
 
